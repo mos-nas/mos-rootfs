@@ -23,6 +23,8 @@ if [ "$2" = "force_stop" ] ; then
     kill -9 $(pgrep -f "snapraid -c /boot/config/snapraid/$1.conf") 2>/dev/null
     kill -9 $(pgrep -f "mos-snapraid $1" | grep -v $$) 2>/dev/null
     rm -f /run/snapraid/$1.socket
+    # Restore applications that were stopped for a sync, the killed background block never did this
+    mos-api_cli sync:apps-start "$1" >/dev/null 2>&1
     notify -t "SnapRAID" -m "SnapRAID operation for Pool $1 forcefully stopped" -p "warning"
     echo "SnapRAID operation for Pool: $1 forcefully stopped"
     exit 0
@@ -78,6 +80,11 @@ done
 
 # Start SnapRAID operation in background
 {
+  # Stop running applications before a sync when stop_applications is enabled, then wait
+  if [ "$2" = "sync" ] ; then
+    mos-api_cli sync:apps-stop "$1" >/dev/null 2>&1
+  fi
+
   # Send notification and start SnapRAID operation
   notify -t "SnapRAID" -m "Starting SnapRAID operation $2 for Pool: $1" -p "info"
   snapraid -c /boot/config/snapraid/$1.conf$FIX_DISKS -l ">&2" $2 2>&1 1>/run/snapraid/$1.socket \
@@ -146,6 +153,11 @@ done
     [ ! -d /boot/logs/snapraid ] && \
       mkdir -p /boot/logs/snapraid
     cp /var/log/snapraid/${1}-${LOG_DATE}-${2} /boot/logs/snapraid/${1}-${LOG_DATE}-${2}.log
+  fi
+
+  # Restart applications that were stopped before the sync
+  if [ "$2" = "sync" ] ; then
+    mos-api_cli sync:apps-start "$1" >/dev/null 2>&1
   fi
 
   # Remove socket file
