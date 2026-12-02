@@ -66,6 +66,7 @@ const commands = {
   },
 
   'system:auto-update': {
+    hidden: true,
     description: 'Run scheduled automatic MOS update',
     handler: async () => await getService('mos').autoUpdateOS()
   },
@@ -225,6 +226,7 @@ const commands = {
 
   // Plugins
   'plugins:updatecheck': {
+    hidden: true,
     description: 'Check for plugin updates (--notify to send notification)',
     handler: async (args) => {
       const notify = args.includes('--notify');
@@ -233,6 +235,7 @@ const commands = {
   },
 
   'plugins:update': {
+    hidden: true,
     description: 'Update plugins (optional: plugin name, --notify for updatecheck)',
     handler: async (args) => {
       const notify = args.includes('--notify');
@@ -278,6 +281,7 @@ const commands = {
 
   // NUT / UPS
   'ups:event': {
+    hidden: true,
     description: 'Handle a NUT event (called by upsmon NOTIFYCMD): ups:event <TYPE>',
     handler: async (args) => {
       const type = args[0];
@@ -295,6 +299,7 @@ const commands = {
 
   // Docker Compose
   'compose:sync-shas': {
+    hidden: true,
     description: 'Sync local SHAs to remote SHAs for a compose stack: compose:sync-shas <name>',
     handler: async (args) => {
       const name = args[0];
@@ -305,14 +310,45 @@ const commands = {
     }
   },
 
+  // SnapRAID sync application handling (hidden, called by mos-snapraid)
+  'sync:apps-stop': {
+    hidden: true,
+    description: 'Stop running applications before a SnapRAID sync: sync:apps-stop <poolname>',
+    handler: async (args) => {
+      const poolName = args[0];
+
+      if (!poolName) {
+        throw new Error('Pool name is required. Usage: sync:apps-stop <poolname>');
+      }
+
+      return await getPoolsService().stopApplicationsForSync(poolName);
+    }
+  },
+
+  'sync:apps-start': {
+    hidden: true,
+    description: 'Restore applications stopped for a SnapRAID sync: sync:apps-start <poolname>',
+    handler: async (args) => {
+      const poolName = args[0];
+
+      if (!poolName) {
+        throw new Error('Pool name is required. Usage: sync:apps-start <poolname>');
+      }
+
+      return await getPoolsService().restoreApplicationsAfterSync(poolName);
+    }
+  },
+
   // Help
   'help': {
     description: 'Show this help message',
     handler: async () => {
       console.log('MOS API CLI - Available commands:\n');
-      Object.entries(commands).forEach(([cmd, info]) => {
-        console.log(`  ${cmd.padEnd(20)} ${info.description}`);
-      });
+      Object.entries(commands)
+        .filter(([, info]) => !info.hidden)
+        .forEach(([cmd, info]) => {
+          console.log(`  ${cmd.padEnd(20)} ${info.description}`);
+        });
       console.log('\nUsage: mos-api_cli <command> [options]');
       return null;
     }
