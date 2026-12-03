@@ -132,7 +132,7 @@ case "$1" in
         start_tailscale
         start_webui
         case "$?" in
-          0) log_end_msg 0; check_admin ;;
+          0) log_end_msg 0 ;;
           1) log_end_msg 1 ;; # Old process is still running
           *) log_end_msg 1 ;; # Failed to start
         esac
