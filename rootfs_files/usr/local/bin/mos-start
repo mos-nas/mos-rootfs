@@ -164,18 +164,84 @@ docker_network_create() {
   fi
 }
 
+# Pick the parent for the docker macvlan/ipvlan network.
+#
+# Three stages, each validated, because a single source is wrong in too many
+# layouts:
+#   1. the device of a default route, accepted only when it is a real ethernet
+#      link. WireGuard / Tailscale / Netbird / tun / ppp report link/none or
+#      link/ppp and are skipped, which matters because they often install a
+#      default route with a better metric than the LAN;
+#   2. the bridge or VLAN that owns the configured default gateway. This needs
+#      no live link, so it still answers at boot before DHCP has replied;
+#   3. the legacy eth0 -> br0 assumption, last resort only.
+#
+# The "dev" token is matched by name instead of by field position: on a line
+# such as "default dev wg0 scope link" the fifth field is not an interface.
+detect_lan_interface() {
+  for candidate in $(ip -o -4 route show default 2>/dev/null \
+      | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); break}}'); do
+    case "$candidate" in
+      ''|lo|shim-*|docker*|br-*|veth*|virbr*|cni*|cali*|flannel*|tailscale*|wg*|wt*|\
+      zt*|nebula*|nordlynx*|proton*|mycelium*|zerotier*|tun*|tap*|ppp*|ip6tnl*|sit*|\
+      gre*|erspan*|vxlan*|dummy*)
+        continue ;;
+    esac
+    [ -d "/sys/class/net/$candidate" ] || continue
+    ip -o link show dev "$candidate" 2>/dev/null | grep -q 'link/ether' || continue
+    echo "$candidate"
+    return 0
+  done
+
+  # An interface that already carries the default gateway ...
+  candidate=$(echo "$NETWORK_JSON" | jq -r '
+    (.interfaces // [])[]
+    | select((.status // "enabled") == "enabled")
+    | select((.ipv4 // []) | any((.gateway // "") != ""))
+    | .name' 2>/dev/null | head -1)
+  [ -n "$candidate" ] && { echo "$candidate"; return 0; }
+
+  # ... or a VLAN sub-interface that does ...
+  candidate=$(echo "$NETWORK_JSON" | jq -r '
+    (.interfaces // [])[]
+    | . as $iface
+    | (.vlans // [])[]
+    | select(((.ipv4 // []) | any((.gateway // "") != "")))
+    | "\($iface.name).\(.vlan_id)"' 2>/dev/null | head -1)
+  [ -n "$candidate" ] && { echo "$candidate"; return 0; }
+
+  # ... or the bridge holding eth0 / an eth0.<vid> member.
+  echo "$NETWORK_JSON" | jq -r --arg n "eth0" \
+    '.interfaces[] | select(.type=="bridge" and ((.interfaces // []) | any(. == $n or startswith($n + ".")))) | .name' 2>/dev/null | head -1
+}
+
 # Check if Docker interface for ipvlan/macvlan is already in place
 docker_network_check() {
   DOCKER_NET_MODE=$(echo "$DOCKER_JSON" | jq -r '.docker_net.mode')
   INTERFACE_MODE=$(echo "$NETWORK_JSON" | jq -r '.interfaces[] | select(.name == "eth0") | .type')
   sleep 1
 
-  if [ "$INTERFACE_MODE" = "bridged" ] ; then
-    INTERFACE=br0
-    WRONG_INTERFACE=eth0
-  else
-    INTERFACE=eth0
+  INTERFACE=$(detect_lan_interface)
+  if [ -z "$INTERFACE" ]; then
+    if [ "$INTERFACE_MODE" = "bridged" ] ; then
+      INTERFACE=br0
+    else
+      INTERFACE=eth0
+    fi
+  fi
+
+  # Boot race: never attach the network to a device that does not exist yet.
+  attempt=0
+  while [ ! -d "/sys/class/net/$INTERFACE" ] && [ "$attempt" -lt 30 ]; do
+    sleep 1
+    attempt=$((attempt + 1))
+  done
+
+  # Whichever of eth0 / a bridge is NOT the chosen parent is the stale one.
+  if [ "$INTERFACE" = "eth0" ] ; then
     WRONG_INTERFACE=br0
+  else
+    WRONG_INTERFACE=eth0
   fi
 
   # Remove the wrong interface network - using network ID to avoid corrupted state issues
