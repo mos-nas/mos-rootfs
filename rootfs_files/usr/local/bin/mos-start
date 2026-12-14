@@ -164,18 +164,70 @@ docker_network_create() {
   fi
 }
 
+# Resolve the macvlan/ipvlan parent: default-route device (real ethernet only - VPN tunnels often hold
+# the default route but fail as parent), then the interface/VLAN owning the configured gateway (works
+# before DHCP), then the legacy eth0/br0 assumption.
+detect_lan_interface() {
+  for candidate in $(ip -o -4 route show default 2>/dev/null \
+      | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); break}}'); do
+    case "$candidate" in
+      ''|lo|shim-*|docker*|br-*|veth*|virbr*|cni*|cali*|flannel*|tailscale*|wg*|wt*|\
+      zt*|nebula*|nordlynx*|proton*|mycelium*|zerotier*|tun*|tap*|ppp*|ip6tnl*|sit*|\
+      gre*|erspan*|vxlan*|dummy*)
+        continue ;;
+    esac
+    [ -d "/sys/class/net/$candidate" ] || continue
+    ip -o link show dev "$candidate" 2>/dev/null | grep -q 'link/ether' || continue
+    echo "$candidate"
+    return 0
+  done
+
+  # Config fallback, needs no live link: gateway owner, then VLAN with gateway, then bridge holding eth0.
+  candidate=$(echo "$NETWORK_JSON" | jq -r '
+    (.interfaces // [])[]
+    | select((.status // "enabled") == "enabled")
+    | select((.ipv4 // []) | any((.gateway // "") != ""))
+    | .name' 2>/dev/null | head -1)
+  [ -n "$candidate" ] && { echo "$candidate"; return 0; }
+
+  candidate=$(echo "$NETWORK_JSON" | jq -r '
+    (.interfaces // [])[]
+    | . as $iface
+    | (.vlans // [])[]
+    | select(((.ipv4 // []) | any((.gateway // "") != "")))
+    | "\($iface.name).\(.vlan_id)"' 2>/dev/null | head -1)
+  [ -n "$candidate" ] && { echo "$candidate"; return 0; }
+
+  echo "$NETWORK_JSON" | jq -r --arg n "eth0" \
+    '.interfaces[] | select(.type=="bridge" and ((.interfaces // []) | any(. == $n or startswith($n + ".")))) | .name' 2>/dev/null | head -1
+}
+
 # Check if Docker interface for ipvlan/macvlan is already in place
 docker_network_check() {
   DOCKER_NET_MODE=$(echo "$DOCKER_JSON" | jq -r '.docker_net.mode')
   INTERFACE_MODE=$(echo "$NETWORK_JSON" | jq -r '.interfaces[] | select(.name == "eth0") | .type')
   sleep 1
 
-  if [ "$INTERFACE_MODE" = "bridged" ] ; then
-    INTERFACE=br0
-    WRONG_INTERFACE=eth0
-  else
-    INTERFACE=eth0
+  INTERFACE=$(detect_lan_interface)
+  if [ -z "$INTERFACE" ]; then
+    if [ "$INTERFACE_MODE" = "bridged" ] ; then
+      INTERFACE=br0
+    else
+      INTERFACE=eth0
+    fi
+  fi
+
+  # Boot race: never attach the network to a device that does not exist yet.
+  attempt=0
+  while [ ! -d "/sys/class/net/$INTERFACE" ] && [ "$attempt" -lt 30 ]; do
+    sleep 1
+    attempt=$((attempt + 1))
+  done
+
+  if [ "$INTERFACE" = "eth0" ] ; then
     WRONG_INTERFACE=br0
+  else
+    WRONG_INTERFACE=eth0
   fi
 
   # Remove the wrong interface network - using network ID to avoid corrupted state issues
