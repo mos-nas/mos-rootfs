@@ -228,9 +228,20 @@ ext4_mount_disk() {
       return 1
     fi
     mount -t ext4 $MOUNT_OPTIONS /dev/mapper/${2}_1 /mnt/$2
+    EXIT_STATUS=$?
+    if [ "$EXIT_STATUS" != "0" ] ; then
+       mount_failure_notify "$2"
+       return 1
+    fi
   else
     mount -t ext4 $MOUNT_OPTIONS $DEVICE_PATH /mnt/$2
+    EXIT_STATUS=$?
+    if [ "$EXIT_STATUS" != "0" ] ; then
+       mount_failure_notify "$2"
+       return 1
+    fi
   fi
+  return 0
 }
 
 # Mount xfs disk and check if it's a LUKS encrypted
@@ -249,9 +260,20 @@ xfs_mount_disk() {
       return 1
     fi
     mount -t xfs $MOUNT_OPTIONS /dev/mapper/${2}_1 /mnt/$2
+    EXIT_STATUS=$?
+    if [ "$EXIT_STATUS" != "0" ] ; then
+       mount_failure_notify "$2"
+       return 1
+    fi
   else
     mount -t xfs $MOUNT_OPTIONS $DEVICE_PATH /mnt/$2
+    EXIT_STATUS=$?
+    if [ "$EXIT_STATUS" != "0" ] ; then
+       mount_failure_notify "$2"
+       return 1
+    fi
   fi
+  return 0
 }
 
 # Execute script if one is found after pool is mounted
