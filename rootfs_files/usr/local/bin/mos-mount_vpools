@@ -23,7 +23,7 @@ path_failure_notify() {
 
 # Create vpool directory
 create_vpool_directory() {
-  if [ "$(mount | grep "/mnt/$1")" ] ; then
+  if mountpoint -q "/mnt/$1" ; then
     return 1
   elif [ ! -d /mnt/$1 ] ; then
     logger "Mounting vpool: $1"
