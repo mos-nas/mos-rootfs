@@ -48,7 +48,7 @@ uuid_check() {
 
 # Create pool directory and mergerfs mount when pool is mergerfs
 create_pool_directory() {
-  if [ "$(mount | grep "/mnt/$1")" ] ; then
+  if mountpoint -q "/mnt/$1" ; then
     return 1
   elif [ ! -d /mnt/$1 ] ; then
     mkdir -p /mnt/$1
