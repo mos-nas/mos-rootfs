@@ -26,8 +26,11 @@ if [ "$SPINDOWN" = "0" ] ; then
   exit 0
 fi
 
-# Set check interval in seconds
+# Set check interval in seconds, exit if INTERVAL is 0
 INTERVAL=$((SPINDOWN * 60))
+if [ "$INTERVAL" -le 0 ] ; then
+  exit 0
+fi
 
 # Set function to get I/O count from disk
 get_io_count() {
