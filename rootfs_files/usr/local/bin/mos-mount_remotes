@@ -31,6 +31,7 @@ for remote_name in $REMOTES; do
     version=$(echo "$REMOTE_JSON" | jq -r '.version // "3.0"')
     uid=$(echo "$REMOTE_JSON" | jq -r '.uid')
     gid=$(echo "$REMOTE_JSON" | jq -r '.gid')
+    options=$(echo "$REMOTE_JSON" | jq -r '.options // [] | join(",")')
 
     # Resolve hostname to IP
     mount_server="$server"
@@ -64,6 +65,9 @@ for remote_name in $REMOTES; do
       [ "$gid" != "null" ] && \
         SMB_OPTIONS="$SMB_OPTIONS,gid=${gid}"
 
+      [ -n "$options" ] && \
+        SMB_OPTIONS="$SMB_OPTIONS,$options"
+
       # Create share directory
       [ ! -d /mnt/remotes/${server}/${share} ] && \
         mkdir -p /mnt/remotes/${server}/${share}
@@ -83,6 +87,9 @@ for remote_name in $REMOTES; do
 
       [ "$gid" != "null" ] && \
         NFS_OPTIONS="$NFS_OPTIONS,gid=${gid}"
+
+      [ -n "$options" ] && \
+        NFS_OPTIONS="$NFS_OPTIONS,$options"
 
       # Sanitize share name
       share_name=$(echo "$share" | sed 's|^/\+||;s|/\+$||;s|/|_|g;s|[^a-zA-Z0-9_-]|_|g')
