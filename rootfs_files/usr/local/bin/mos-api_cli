@@ -250,12 +250,13 @@ const commands = {
 
   // Diagnostics
   'diag': {
-    description: 'Collect diagnostics bundle (files + commands, no API needed)',
-    handler: async () => {
+    description: 'Collect diagnostics bundle (files + commands, no API needed, --sanitize to redact credentials)',
+    handler: async (args) => {
       const diagnosticsService = getService('diagnostics');
+      const sanitize = args.includes('--sanitize');
 
       console.log('Collecting diagnostics (files + commands)...');
-      const tempDir = await diagnosticsService.collect({ types: ['file', 'command'] });
+      const tempDir = await diagnosticsService.collect({ types: ['file', 'command'], sanitize });
       const archivePath = await diagnosticsService.createArchive(tempDir);
       await diagnosticsService.cleanup(tempDir);
 
@@ -265,12 +266,13 @@ const commands = {
   },
 
   'diag:full': {
-    description: 'Collect full diagnostics (including service calls)',
-    handler: async () => {
+    description: 'Collect full diagnostics (including service calls, --sanitize to redact credentials)',
+    handler: async (args) => {
       const diagnosticsService = getService('diagnostics');
+      const sanitize = args.includes('--sanitize');
 
       console.log('Collecting full diagnostics (files + commands + services)...');
-      const tempDir = await diagnosticsService.collect();
+      const tempDir = await diagnosticsService.collect({ sanitize });
       const archivePath = await diagnosticsService.createArchive(tempDir);
       await diagnosticsService.cleanup(tempDir);
 
