@@ -283,6 +283,7 @@ if [ "$UPDATE_MICROCODE" = "true" ] ; then
     if [ "$(md5sum /var/mos/mos-update/update/microcode | awk '{print $1}')" != "$(cat /var/mos/mos-update/update/microcode.md5)" ] ; then
       notify -t "$MOS_TITLE" -m "microcode checksum error, not updating microcode" -p "alert"
       rm -rf /var/mos/mos-update/update/microcode*
+      UPDATE_MICROCODE="false"
     else
       echo "microcode checksum OK"
     fi
