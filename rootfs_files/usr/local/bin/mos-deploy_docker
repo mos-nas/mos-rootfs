@@ -111,6 +111,15 @@ docker_cmd+=(--name "$name")
 
 # Add values to docker_cmd
 if [[ "$network" != "null" && -n "$network" ]] ; then
+  lan_network=false
+  case "$network" in
+    bridge|host|none|container:*) ;;
+    *)
+      case "$(docker network inspect -f '{{.Driver}} {{index .Options "com.docker.network.bridge.name"}}' "$network" 2>/dev/null)" in
+        ipvlan*|macvlan*|"bridge br0") lan_network=true ;;
+      esac
+    ;;
+  esac
   docker_cmd+=(--network "$network")
 fi
 
@@ -132,6 +141,7 @@ case "$network" in
     # If it *does* start with container:, skip port mapping
   ;;
   *)
+    [[ "${lan_network:-false}" = "true" ]] && config=$(echo "$config" | jq -c 'del(.ports)')
     ports_json=$(echo "$config" | jq -c '.ports[]?' 2>/dev/null)
     if [[ -n "$ports_json" ]] ; then
       while IFS= read -r i ; do
