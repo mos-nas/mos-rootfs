@@ -141,6 +141,12 @@ optional_packages() {
   fi
 }
 
+pin_br0_address() {
+  [ -d /sys/class/net/br0/bridge ] || return 0
+  BR0_ADDRESS=$(cat /sys/class/net/br0/address 2>/dev/null)
+  [ -n "$BR0_ADDRESS" ] && ip link set dev br0 address "$BR0_ADDRESS"
+}
+
 # Create Docker network interface for ipvlan/macvlan
 docker_network_create() {
   DOCKER_NET_CONFIG=$(echo "$DOCKER_JSON" | jq -r '.docker_net.config')
@@ -153,15 +159,61 @@ docker_network_create() {
     DOCKER_GATEWAY="$(echo "$DOCKER_NET_CONFIG" | jq -r '.[].gateway')"
   fi
 
-  NETWORK_CREATE_OUTPUT=$(docker network create -d $2 \
+  local driver=$2 options="-o parent=$1"
+  if [ "$2" = "br0" ] ; then
+    driver=$DOCKER_NET_MODE
+    if [ -n "$DOCKER_SUBNET" ] ; then
+      driver=bridge
+      options="-o com.docker.network.bridge.name=br0 -o com.docker.network.bridge.inhibit_ipv4=true -o com.docker.network.bridge.enable_ip_masquerade=false -o com.docker.network.bridge.gateway_mode_ipv4=nat-unprotected"
+    fi
+  fi
+
+  NETWORK_CREATE_OUTPUT=$(docker network create -d $driver \
     --subnet=$DOCKER_SUBNET \
     --gateway=$DOCKER_GATEWAY \
-    -o parent=$1 \
+    $options \
     $1 2>&1)
   EXIT_CODE=$?
   if [ "$EXIT_CODE" != "0" ]; then
     echo "ERROR: docker network create failed with exit code $EXIT_CODE: $NETWORK_CREATE_OUTPUT" | logger -t "MOS Docker"
+    return 1
   fi
+}
+
+docker_network_make_way() {
+  NET_JSON=$(docker network inspect "$1" | jq '.[0]')
+  NET_DRIVER=$(printf '%s' "$NET_JSON" | jq -r '.Driver')
+  [ "$NET_DRIVER" = "ipvlan" ] || [ "$NET_DRIVER" = "macvlan" ] || return 0
+  if [ "$(printf '%s' "$NET_JSON" | jq '(.EnableIPv6 == true) or ((.IPAM.Config | length) != 1)')" != "false" ] ; then
+    WHY="it has an IPv6 subnet or more than one subnet, which the network on br0 cannot have. To switch without them: remove its containers (MOS keeps their templates), run docker network rm $1, take IPv6 subnets out of the Docker settings and save them"
+  elif ! CONTAINERS=$(docker ps -aq --filter "network=$1") || [ -n "$CONTAINERS" ] ; then
+    WHY="it has containers. To move it: remove them (MOS keeps their templates), save the Docker settings, then add them again from the templates"
+  else
+    docker network rm "$1" >/dev/null 2>&1
+    return
+  fi
+  KEPT_FILE=/boot/config/system/docker/network-kept
+  NET_ID=$(printf '%s' "$NET_JSON" | jq -r '.Id')
+  if [ "$(cat "$KEPT_FILE" 2>/dev/null)" != "$NET_ID" ] ; then
+    echo "Docker network $1 stays $NET_DRIVER: $WHY" | logger -t "MOS Docker"
+    /usr/local/bin/notify -t "Docker" -m "Docker network $1 stays $NET_DRIVER: $WHY" -p "warning" &&
+      mkdir -p "${KEPT_FILE%/*}" && echo "$NET_ID" > "$KEPT_FILE"
+  fi
+  return 1
+}
+
+docker_network_drop_bridge() {
+  [ "$(docker network inspect -f '{{.Driver}} {{index .Options "com.docker.network.bridge.name"}}' br0 2>/dev/null)" = "bridge br0" ] || return 0
+  echo "$NETWORK_JSON" | jq -e '(.interfaces | length) > 0 and (.interfaces | any(.name == "br0" and (.status // "enabled") == "enabled") | not)' >/dev/null || return 0
+  NAMES=$(docker ps -a --filter network=br0 --format '{{.Names}}' | tr '\n' ' ')
+  RUNNING=$(docker ps -q --filter network=br0)
+  [ -z "$RUNNING" ] || docker stop $RUNNING >/dev/null
+  docker network rm br0 >/dev/null 2>&1 || return 0
+  [ -n "$(ls /sys/class/net/br0/brif 2>/dev/null)" ] || ip link del br0 2>/dev/null
+  [ -n "$NAMES" ] || return 0
+  WHY="The bridge br0 is off, so these containers have no network and do not start: ${NAMES% }. Remove them (MOS keeps their templates) and add them again"
+  echo "$WHY" | logger -t "MOS Docker"
+  /usr/local/bin/notify -t "Docker" -m "$WHY" -p "warning"
 }
 
 # Resolve the macvlan/ipvlan parent: default-route device (real ethernet only - VPN tunnels often hold
@@ -230,6 +282,8 @@ docker_network_check() {
     WRONG_INTERFACE=eth0
   fi
 
+  docker_network_drop_bridge
+
   # Remove the wrong interface network - using network ID to avoid corrupted state issues
   WRONG_NET_ID=$(docker network ls --format '{{.ID}} {{.Name}}' | grep " $WRONG_INTERFACE$" | awk '{print $1}')
   if [ ! -z "$WRONG_NET_ID" ] ; then
@@ -237,8 +291,17 @@ docker_network_check() {
   fi
   docker network rm --force "$WRONG_INTERFACE" >/dev/null 2>&1
 
+  NEW_DRIVER=$DOCKER_NET_MODE
+  if [ "$INTERFACE" = "br0" ] && [ -d /sys/class/net/br0/bridge ] &&
+     [[ "$(echo "$DOCKER_JSON" | jq -r '.docker_net.config[]?.subnet')" != *:* ]] ; then
+    NEW_DRIVER=br0
+  fi
+
   # Check if correct interface exists with wrong driver and remove it
   if docker network inspect "$INTERFACE" >/dev/null 2>&1 ; then
+    if [ "$NEW_DRIVER" = "br0" ] ; then
+      docker_network_make_way "$INTERFACE" || NEW_DRIVER=$DOCKER_NET_MODE
+    fi
     CURRENT_DRIVER=$(docker network inspect "$INTERFACE" 2>/dev/null | jq -r '.[].Driver')
     if [ "$DOCKER_NET_MODE" = "ipvlan" ] && [ "$CURRENT_DRIVER" = "macvlan" ] ; then
       docker network rm --force "$INTERFACE" >/dev/null 2>&1
@@ -249,7 +312,8 @@ docker_network_check() {
 
   # Create network if it doesn't exist
   if ! docker network inspect "$INTERFACE" >/dev/null 2>&1; then
-    docker_network_create "$INTERFACE" "$DOCKER_NET_MODE"
+    docker_network_create "$INTERFACE" "$NEW_DRIVER" ||
+      { [ "$NEW_DRIVER" = "br0" ] && docker_network_create "$INTERFACE" "$DOCKER_NET_MODE" ; }
   fi
 }
 
@@ -267,6 +331,7 @@ start_docker() {
     if [ ! -d $DOCKER_APPDATA ] ; then
       mkdir -p $DOCKER_APPDATA
     fi
+    pin_br0_address
     DOCKER_OPTS="$DOCKER_OPTIONS" /etc/init.d/docker start
     docker_network_check
     docker_autostart
