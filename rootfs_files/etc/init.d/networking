@@ -235,6 +235,11 @@ detect_interfaces() {
 
     # Check if physical device (has /device symlink)
     if [ ! -e "$IFACE_PATH/device" ] ; then
+      [ -d "$IFACE_PATH/bridge" ] && continue
+      [ -d "$IFACE_PATH/bonding" ] && continue
+      [ -e "$IFACE_PATH/tun_flags" ] && continue
+      ls -d "$IFACE_PATH"/lower_* > /dev/null 2>&1 && continue
+
       # Fallback: check type (1 = Ethernet)
       [ -f "$IFACE_PATH/type" ] || continue
       IFACE_TYPE=$(cat "$IFACE_PATH/type" 2>/dev/null)
@@ -310,7 +315,8 @@ reconcile_interfaces() {
       CONFIGURED_MACS="${CONFIGURED_MACS} ${IFACE_MAC}"
 
       # Check if MAC exists in detected interfaces
-      DETECTED_NAME=$(echo "$DETECTED_JSON" | jq -r --arg m "$IFACE_MAC" '.[] | select(.mac==$m) | .name')
+      DETECTED_NAME=$(echo "$DETECTED_JSON" | jq -r --arg m "$IFACE_MAC" --arg n "$IFACE_NAME" \
+        '[.[] | select(.mac==$m) | .name] | if index($n) then $n else (.[0] // "") end')
 
       if [ -n "$DETECTED_NAME" ] ; then
         # MAC Address found update kernel name if changed
