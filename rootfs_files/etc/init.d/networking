@@ -375,9 +375,8 @@ configure_interfaces() {
 
   # Cleanup: tear down existing MOS-managed bridges and bonds before reconfiguring
   for BR in $(ls /sys/class/net/*/bridge/bridge_id 2>/dev/null | cut -d/ -f5) ; do
-    case "$BR" in
-      docker*|virbr*|lxcbr*) continue ;;  # skip non-MOS bridges
-    esac
+    jq -e --arg n "$BR" '.interfaces[]? | select(.type == "bridge" and .name == $n)' "$NETWORK_JSON" > /dev/null 2>&1 ||
+      grep -qE "^iface $BR " /etc/network/interfaces 2>/dev/null || continue
     ip link set "$BR" down 2>/dev/null || true
     brctl delbr "$BR" 2>/dev/null || true
   done
@@ -630,11 +629,14 @@ case "$1" in
     else
       log_action_end_msg $?
     fi
+    /usr/local/bin/mos-guest-net restore
   ;;
 
   stop)
     check_network_file_systems
     check_network_swap
+
+    /usr/local/bin/mos-guest-net save
 
     log_action_begin_msg "Deconfiguring network interfaces"
     if timeout 60 ifdown -a --exclude=lo $verbose ; then
@@ -649,6 +651,7 @@ case "$1" in
 
     log_action_begin_msg "Reloading network interfaces configuration"
     state=$(ifquery --state)
+    /usr/local/bin/mos-guest-net save
     timeout 60 ifdown -a --exclude=lo $verbose || true
 
     # MOS custom:
@@ -662,6 +665,7 @@ case "$1" in
     else
       log_action_end_msg $?
     fi
+    /usr/local/bin/mos-guest-net restore
   ;;
 
   force-reload|restart)
@@ -669,6 +673,7 @@ case "$1" in
 
     log_warning_msg "Manual network restart is not recommended. Please use the MOS WebUI to configure networking."
     log_action_begin_msg "Reconfiguring network interfaces"
+    /usr/local/bin/mos-guest-net save
     timeout 60 ifdown -a --exclude=lo $verbose || true
 
     # MOS custom:
@@ -684,6 +689,7 @@ case "$1" in
     else
       log_action_end_msg $?
     fi
+    /usr/local/bin/mos-guest-net restore
   ;;
 
   *)
