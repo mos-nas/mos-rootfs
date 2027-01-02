@@ -28,50 +28,105 @@ TARGETS_CONFIGURED=$(tgtadm -C 0 --op show --mode target 2>/dev/null | grep -E "
 
 # MOS Custom: Configure Target
 configure_target() {
-  tgtadm --lld iscsi --op new --mode target --tid $1 -T $2
+  tgtadm --lld iscsi --op new --mode target --tid "$1" -T "$2"
+}
+
+# MOS Custom: Bind portal address
+bind_portal() {
+  tgtadm --lld iscsi --op new --mode portal --param "portal=$1" && return 0
+  tgtadm -C 0 --op show --mode portal | grep -Fi -q "Portal: $1,"
+}
+
+# MOS Custom: Require CHAP authentication for initiators
+setup_chap() {
+  if ! CHAP_ERROR=$(tgtadm --op new --mode account --user "$2" --password "$3" 2>&1); then
+    if ! printf '%s\n' "$CHAP_ERROR" | grep -qi 'already exists'; then
+      printf '%s\n' "$CHAP_ERROR" >&2
+      return 1
+    fi
+    CHAP_BINDINGS=$(tgtadm -C 0 --op show --mode target | awk -v user="$2" '
+      /^Target [0-9]+:/ { tid = $2; sub(/:$/, "", tid); in_account = 0 }
+      /Account information:/ { in_account = 1; next }
+      /ACL information:/ { in_account = 0 }
+      in_account {
+        line = $0
+        gsub(/^[ \t]+|[ \t]+$/, "", line)
+        if (line == user) print tid
+      }')
+    tgtadm --op delete --mode account --user "$2" && tgtadm --op new --mode account --user "$2" --password "$3" || return 1
+    for CHAP_TID in $CHAP_BINDINGS; do
+      tgtadm --op bind --mode account --tid "$CHAP_TID" --user "$2" || return 1
+    done
+    if ! printf '%s\n' "$CHAP_BINDINGS" | grep -Fqx -- "$1"; then
+      tgtadm --op bind --mode account --tid "$1" --user "$2" || return 1
+    fi
+    return 0
+  fi
+  tgtadm --op bind --mode account --tid "$1" --user "$2"
 }
 
 # MOS Custom: Create LUN
 create_lun() {
-  tgtadm --lld iscsi --op new --mode $3 --tid $1 --lun $2 -b $4
+  tgtadm --lld iscsi --op new --mode "$3" --tid "$1" --lun "$2" -b "$4"
 }
 
 # MOS Custom: Update LUN
 update_lun() {
-  tgtadm --lld iscsi --op update --mode $3 --tid $1 --lun $2 --params $4
+  tgtadm --lld iscsi --op update --mode "$3" --tid "$1" --lun "$2" --params "$4"
 }
 
 # MOS Custom: Create bindings
 create_bindings() {
-  tgtadm --lld iscsi --op bind --mode target --tid $1 -Q $2
-  tgtadm --lld iscsi --op bind --mode target --tid $1 -I ALL
+  if [ -z "$2" ]; then
+    tgtadm --lld iscsi --op bind --mode target --tid "$1" -I ALL
+  else
+    tgtadm --lld iscsi --op bind --mode target --tid "$1" -Q "$2"
+  fi
 }
 
 # MOS Custom: Remove target if somehow exists
 remove_target() {
-  tgtadm --mode target --op delete --tid=$1
+  tgtadm --mode target --op delete --tid="$1"
 }
 
 # MOS Custom: Create Target
 create_target() {
-  TARGET_CONFIG=$(echo "$TARGET_JSON" | jq -r ".[] | select(.id == $1)")
-  IQN=$(echo "$TARGET_CONFIG" | jq -r ".iqn")
+  TARGET_CONFIG=$(echo "$TARGET_JSON" | jq -c ".[] | select(.id == $1)")
+  IQN=$(printf '%s\n' "$TARGET_CONFIG" | jq -r ".iqn")
   configure_target "$1" "$IQN"
-  LUNS=$(echo "$TARGET_CONFIG" | jq -r ".luns[].id")
-  for lun_id in $LUNS ; do
-    LUN_CONFIG=$(echo "$TARGET_CONFIG" | jq -r ".luns[] | select(.id == $lun_id)")
-    LUN_MODE=$(echo "$LUN_CONFIG" | jq -r '.mode')
-    LUN_PATH=$(echo "$LUN_CONFIG" | jq -r '.path')
-    LUN_RW_MODE=$(echo "$LUN_CONFIG" | jq -r '.backing_store')
-    create_lun "$1" "$lun_id" "$LUN_MODE" "$LUN_PATH"
-    if [ "$LUN_RW_MODE" = "ro" ] ; then
-      update_lun "$1" "$lun_id" "$LUN_MODE" "readonly=1"
+  PORTAL=$(printf '%s\n' "$TARGET_CONFIG" | jq -r '.portal // empty')
+  if [ ! -z "$PORTAL" ] && [ "$PORTAL" != "0.0.0.0:3260" ] ; then
+    bind_portal "$PORTAL" || return 1
+  fi
+  printf '%s\n' "$TARGET_CONFIG" | jq -c '(.luns // [])[]' | while read -r LUN_CONFIG ; do
+    LUN_ID=$(printf '%s\n' "$LUN_CONFIG" | jq -r '.id')
+    LUN_MODE=$(printf '%s\n' "$LUN_CONFIG" | jq -r '.mode // "logicalunit"')
+    LUN_PATH=$(printf '%s\n' "$LUN_CONFIG" | jq -r '.path')
+    LUN_RW_MODE=$(printf '%s\n' "$LUN_CONFIG" | jq -r '.backing_store // "rdwr"')
+    create_lun "$1" "$LUN_ID" "$LUN_MODE" "$LUN_PATH"
+    if [ "$LUN_RW_MODE" = "ro" ] || [ "$LUN_RW_MODE" = "rdonly" ] ; then
+      update_lun "$1" "$LUN_ID" "$LUN_MODE" "readonly=1"
     fi
   done
-  ALLOWED_INITIATORS=$(echo "$TARGET_CONFIG" | jq -r ".initiators[].iqn")
-  for allowed_initiator in $ALLOWED_INITIATORS ; do
-    create_bindings "$1" "$allowed_initiator"
-  done
+  CHAP_METHOD=$(printf '%s\n' "$TARGET_CONFIG" | jq -r '.authentication.method // "none"')
+  CHAP_USER=$(printf '%s\n' "$TARGET_CONFIG" | jq -r '.authentication.username // empty')
+  CHAP_PASSWORD=$(printf '%s\n' "$TARGET_CONFIG" | jq -r '.authentication.password // empty')
+  if [ "$CHAP_METHOD" = "chap" ] ; then
+    if [ -z "$CHAP_USER" ] || [ -z "$CHAP_PASSWORD" ] ; then
+      printf 'CHAP username and password are required for target %s\n' "$1" >&2
+      return 1
+    fi
+    setup_chap "$1" "$CHAP_USER" "$CHAP_PASSWORD" || return 1
+  fi
+  INITIATORS=$(printf '%s\n' "$TARGET_CONFIG" | jq -c '(.initiators // [])[]')
+  if [ -z "$INITIATORS" ] ; then
+    create_bindings "$1"
+  else
+    printf '%s\n' "$INITIATORS" | while read -r INITIATOR_CONFIG ; do
+      INITIATOR_IQN=$(printf '%s\n' "$INITIATOR_CONFIG" | jq -r '.iqn')
+      create_bindings "$1" "$INITIATOR_IQN"
+    done
+  fi
 }
 
 start()
@@ -97,11 +152,11 @@ start()
   if [ ! -z "$TARGET_IDS" ] && [ "$TARGET_IDS" != "null" ] ; then
     IFS=$'\n'
     for target_id in $TARGET_IDS ; do
-      if ! echo "$TARGETS_CONFIGURED" | grep -q "^$target_id$" ; then
-        create_target "$target_id"
+      if ! echo "$TARGETS_CONFIGURED" | grep -q "^${target_id}$" ; then
+        create_target "$target_id" || exit 1
       else
         remove_target "$target_id"
-        create_target "$target_id"
+        create_target "$target_id" || exit 1
       fi
     done
   fi
@@ -195,4 +250,3 @@ case $1 in
     exit 2
   ;;
 esac
-
