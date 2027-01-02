@@ -1,0 +1,116 @@
+#!/bin/bash
+
+STATE=/run/network/guest_net
+SYS=/sys/class/net
+
+say() { logger -t mos-guest-net "$*"; }
+tell() { say "$1"; /usr/local/bin/notify -t "Docker" -m "$1" -p "alert"; }
+docker_runs() { [ -S /var/run/docker.sock ] && timeout 10 docker info > /dev/null 2>&1; }
+
+save() {
+  local out="" br port vlans net driver parent
+  for br in "$SYS"/*/bridge ; do
+    [ -d "$br" ] || continue
+    br=$(basename "$(dirname "$br")")
+    for port in "$SYS/$br"/brif/* ; do
+      [ -e "$port" ] || continue
+      port=$(basename "$port")
+      [ -e "$SYS/$port/tun_flags" ] || ip -d -o link show dev "$port" | grep -qw veth || continue
+      vlans=""
+      if [ "$(cat "$SYS/$br/bridge/vlan_filtering" 2> /dev/null)" = "1" ] ; then
+        vlans=$(bridge -j vlan show dev "$port" | jq -r '[.[].vlans[] | "\(.vlan)" + (if (.flags // []) | index("PVID") then "p" else "" end) + (if (.flags // []) | index("Egress Untagged") then "u" else "" end)] | join(",")')
+      fi
+      out+="port $br $port $(cat "$SYS/$br/brif/$port/hairpin_mode" 2> /dev/null || echo 0) ${vlans:--} $(cat "$SYS/$port/ifindex")"$'\n'
+    done
+  done
+  if docker_runs ; then
+    for net in $(docker network ls --format '{{.Name}}' --filter driver=macvlan --filter driver=ipvlan) ; do
+      parent=$(docker network inspect -f '{{index .Options "parent"}}' "$net")
+      [ -n "$parent" ] && [ -e "$SYS/$parent/ifindex" ] && out+="net $net $parent $(cat "$SYS/$parent/ifindex")"$'\n'
+    done
+  fi
+  [ -n "$out" ] || return 0
+  mkdir -p "$(dirname "$STATE")" || return 1
+  { printf '%s' "$out" ; cat "$STATE" 2> /dev/null ; } |
+    awk '!seen[$1 " " ($1 == "port" ? $3 : $2)]++' > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+}
+
+put_back() {
+  local br=$1 port=$2 vlan id flags
+  [ -e "$SYS/$port" ] && [ "$(cat "$SYS/$port/ifindex")" = "$5" ] || return 0
+  [ -e "$SYS/$port/master" ] && return 0
+  [ -d "$SYS/$br/bridge" ] || return 1
+  ip link set dev "$br" address "$(cat "$SYS/$br/address")"
+  ip link set dev "$port" master "$br" || return 1
+  ip link set dev "$port" up
+  [ "$3" = "1" ] && ip link set dev "$port" type bridge_slave hairpin on
+  if [ "$4" != "-" ] ; then
+    bridge vlan del dev "$port" vid 1 2> /dev/null
+    for vlan in ${4//,/ } ; do
+      id=${vlan%%[pu]*}
+      flags=""
+      [[ $vlan == *p* ]] && flags+=" pvid"
+      [[ $vlan == *u* ]] && flags+=" untagged"
+      bridge vlan add dev "$port" vid "$id" $flags
+    done
+  fi
+}
+
+connect() {
+  if [ -z "$mac" ] ; then
+    set -f ; docker network connect $args "$1" "$id" 2>&1
+  else
+    curl -sS --fail-with-body --unix-socket /var/run/docker.sock -H 'Content-Type: application/json' -d "$body" "http://localhost/networks/$1/connect" 2>&1
+  fi
+}
+
+reconnect() {
+  local id endpoint args out mac body root
+  root=$(docker info -f '{{.DockerRootDir}}')
+  for id in $(docker ps -q --no-trunc --filter "network=$1") ; do
+    endpoint=$(docker inspect "$id" | jq -c --arg net "$1" '.[0] | .Id as $id | .NetworkSettings.Networks[$net] as $n | select($n) | {
+      ip: ($n.IPAMConfig.IPv4Address // ""), ip6: ($n.IPAMConfig.IPv6Address // ""),
+      aliases: [($n.Aliases // [])[] | select(. as $a | $id | startswith($a) | not)],
+      links: ($n.Links // []), options: ($n.DriverOpts // {}) }')
+    [ -n "$endpoint" ] || continue
+    mac=$(jq -r --arg net "$1" '.NetworkSettings.Networks[$net].DesiredMacAddress // ""' "$root/containers/$id/config.v2.json")
+    body=$(printf '%s' "$endpoint" | jq -c --arg id "$id" --arg mac "$mac" '{Container: $id, EndpointConfig: {MacAddress: $mac,
+      IPAMConfig: {IPv4Address: .ip, IPv6Address: .ip6}, Aliases: .aliases, Links: .links, DriverOpts: .options}}')
+    args=$(printf '%s' "$endpoint" | jq -r '[
+      (if .ip != "" then "--ip", .ip else empty end), (if .ip6 != "" then "--ip6", .ip6 else empty end),
+      (.aliases[] | "--alias", .), (.links[] | "--link", .),
+      (.options | to_entries[] | "--driver-opt", "\(.key)=\(.value)")] | join(" ")')
+    out=$(docker network disconnect -f "$1" "$id" 2>&1) || { say "container $id stays without network $1: $out" ; continue ; }
+    out=$(connect "$1") || { sleep 2 ; out=$(connect "$1") ; } ||
+      tell "Container ${id:0:12} lost network $1 in the network restart. Connect it again with: docker network connect ${args:+$args }$1 ${id:0:12}${mac:+ (it gets a new hardware address, not $mac)}. Docker said: $out"
+  done
+}
+
+restore() {
+  [ -f "$STATE" ] || return 0
+  local kind a b c d e told keep=""
+  while read -r kind a b c d e told ; do
+    case "$kind" in
+      port)
+        put_back "$a" "$b" "$c" "$d" "$e" && continue
+        [ -n "$told" ] || tell "Guest port $b is not back on $a. The next networking restart tries again."
+        keep+="port $a $b $c $d $e told"$'\n'
+      ;;
+      net)
+        if [ ! -e "$SYS/$b/ifindex" ] ; then
+          [ -n "$d" ] || tell "Network card $b is not up, so the containers on Docker network $a stay disconnected. The next networking restart tries again; restarting Docker does too."
+          keep+="net $a $b $c told"$'\n'
+        elif [ "$(cat "$SYS/$b/ifindex")" != "$c" ] && docker_runs ; then
+          reconnect "$a"
+        fi
+      ;;
+    esac
+  done < "$STATE"
+  if [ -n "$keep" ] ; then printf '%s' "$keep" > "$STATE" ; else rm -f "$STATE" ; fi
+}
+
+case "$1" in
+  save) save ;;
+  restore) restore ;;
+  *) echo "usage: mos-guest-net save|restore" >&2 ; exit 2 ;;
+esac
