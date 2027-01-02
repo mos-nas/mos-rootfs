@@ -30,9 +30,6 @@ RET=0
 
 smartd_opts="--pidfile $PIDFILE $smartd_opts"
 
-# MOS Custom: add smart_opts
-smartd_opts="$smartd_opts -q errors"
-
 enable_smart() {
   log_action_begin_msg "Enabling S.M.A.R.T."
   for device in $enable_smart ; do
